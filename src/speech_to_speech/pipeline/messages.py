@@ -9,7 +9,7 @@ constants.
 from __future__ import annotations
 
 from time import perf_counter
-from typing import Final, Literal, Optional, TypeAlias
+from typing import Any, Final, Literal, Optional, TypeAlias
 
 import numpy as np
 from openai.types.realtime.realtime_response_create_params import RealtimeResponseCreateParams
@@ -162,6 +162,7 @@ class GenerateResponseRequest(PipelineMessage):
     response: RealtimeResponseCreateParams | None = None
     language_code: Optional[str] = None
     conversation_id: str | None = None
+    session_context: dict[str, Any] | None = None
     turn_id: str | None = None
     turn_revision: int | None = None
     speech_stopped_at_s: float | None = None

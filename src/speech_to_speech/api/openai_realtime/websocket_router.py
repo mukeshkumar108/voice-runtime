@@ -20,6 +20,10 @@ from openai.types.realtime import (
 )
 
 from speech_to_speech.api.openai_realtime.pipeline_unit import PipelineUnit, SessionState
+from speech_to_speech.api.openai_realtime.session_config import (
+    fetch_session_context,
+    session_token_required,
+)
 from speech_to_speech.api.openai_realtime.service import (
     PIPELINE_SAMPLE_RATE,
     build_error_event,
@@ -457,6 +461,27 @@ def create_app(pool: list[PipelineUnit], stop_event: ThreadingEvent) -> FastAPI:
     async def realtime_endpoint(ws: WebSocket) -> None:
         await ws.accept()
 
+        # Optional connect token from the product backend: exchanged server to server for the
+        # session's identity and product context. A bad token never claims a pipeline slot.
+        session_context = None
+        token = ws.query_params.get("token")
+        if token:
+            session_context = await fetch_session_context(token)
+            if session_context is None:
+                await send_ws_event(
+                    ws,
+                    build_error_event("Invalid or expired session token.", error_type="invalid_session_token"),
+                )
+                await ws.close(code=1008, reason="Invalid session token")
+                return
+        elif session_token_required():
+            await send_ws_event(
+                ws,
+                build_error_event("A session token is required.", error_type="session_token_required"),
+            )
+            await ws.close(code=1008, reason="Session token required")
+            return
+
         transport = WebSocketTransport(ws)
         unit = _claim_unit(transport)
         if unit is None:
@@ -481,6 +506,7 @@ def create_app(pool: list[PipelineUnit], stop_event: ThreadingEvent) -> FastAPI:
         try:
             session_id = unit.service.register()
             unit.session.session_id = session_id
+            unit.service.set_session_context(session_id, session_context)
             logger.info(f"Client connected to pipeline {unit.index} (session {session_id})")
 
             # Defensive: drain edge queues and reset events so stale data from a

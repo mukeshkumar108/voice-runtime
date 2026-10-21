@@ -21,6 +21,16 @@ adapter, not a second companion implementation.
 Future modality signals ride in the same envelope (`device`, interruption
 flags) without changing this shape. Voice reports; the brain interprets.
 
+### Per-connection session context
+
+A client may connect to `/v1/realtime?token=<token>`. The token is issued by the product backend and is
+opaque to voice: voice exchanges it (`VOICE_SESSION_CONFIG_URL`, `VOICE_SESSION_CONFIG_KEY`) for
+`{user_id, companion_id, timezone, constitution?}` and copies those into each TurnInput
+(`companion_id`, `trusted_user_context`, and `application_context.character_constitution` as
+`product-context-v1`). Voice never reads meaning from them. An invalid token is rejected before a pipeline
+slot is claimed; a missing token falls back to the launch-time defaults unless
+`VOICE_REQUIRE_SESSION_TOKEN=1`. The client never supplies instruction text.
+
 ## Downward (brain -> voice): streamed text + terminal state
 
 Server-sent events on the stream: `status` (diagnostic phases), `text_delta`

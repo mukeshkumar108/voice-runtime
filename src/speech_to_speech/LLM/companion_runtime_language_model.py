@@ -69,6 +69,9 @@ def is_transport_failure(error_code: str | None) -> bool:
 class CompanionRuntimeModelHandler(BaseOpenAICompatibleHandler):
     """Streams answers from companion-runtime instead of calling an LLM directly."""
 
+    # Per-connection identity/product context for the current turn (see session_config.py).
+    _req_session_context: dict[str, Any] | None = None
+
     # ── setup ─────────────────────────────────────────────────────────────
 
     def setup(
@@ -113,6 +116,7 @@ class CompanionRuntimeModelHandler(BaseOpenAICompatibleHandler):
         # pipeline thread and consumed by _serialize/_iter_* for that turn.
         self._req_conversation_id: str = self.conversation_id
         self._req_reliability: dict[str, Any] | None = None
+        self._req_session_context: dict[str, Any] | None = None
         self._pending_brain_turn: tuple[str, str] | None = None
         self._last_brain_error_code: str | None = None
         self._turn_started_at: float = 0.0
@@ -142,6 +146,7 @@ class CompanionRuntimeModelHandler(BaseOpenAICompatibleHandler):
         """
         self._req_conversation_id = request.conversation_id or self.conversation_id
         self._req_reliability = self._reliability_from_uncertainty(request.transcript_uncertainty)
+        self._req_session_context = request.session_context
         self._pending_brain_turn = None
         self._last_brain_error_code = None
         self._turn_started_at = monotonic()
@@ -219,19 +224,31 @@ class CompanionRuntimeModelHandler(BaseOpenAICompatibleHandler):
             len(history),
             (self._req_reliability or {}).get("status"),
         )
-        return {
+        # Per-connection identity and product context come from the product backend via the
+        # connect token; without one the launch-time defaults apply. Voice carries, never reads.
+        ctx = self._req_session_context or {}
+        payload: dict[str, Any] = {
             "contract_version": "v1",
             "turn_id": turn_id,
             "conversation_id": conversation_id,
-            "companion_id": self.companion_id,
+            "companion_id": ctx.get("companion_id", self.companion_id),
             "selected_model_id": self.selected_model_id,
             "current_sanitized_message": latest_user,
             "message_parts": [{"type": "text", "text": latest_user}] if latest_user.strip() else [],
             "canonical_history": history,
-            "trusted_user_context": {"user_id": self.user_id, "timezone": self.timezone},
+            "trusted_user_context": {
+                "user_id": ctx.get("user_id", self.user_id),
+                "timezone": ctx.get("timezone", self.timezone),
+            },
             "transcript_reliability": self._req_reliability,
             "medium": "voice",
         }
+        if ctx.get("constitution"):
+            payload["application_context"] = {
+                "context_type": "product-context-v1",
+                "character_constitution": ctx["constitution"],
+            }
+        return payload
 
     def _build_optional_kwargs(self, req_tools: Any, req_tool_choice: Any) -> dict[str, Any]:
         # Tools execute inside the brain. Voice never forwards client tools.

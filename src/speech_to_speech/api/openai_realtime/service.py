@@ -170,6 +170,8 @@ class ConnState(BaseModel):
 
     session_id: str = Field(default_factory=lambda: _generate_id("session"))
     conversation_id: str = Field(default_factory=lambda: _generate_id("conv"))
+    # Opaque per-connection context (identity, product context) from the product backend; carried, never read.
+    session_context: Optional[dict[str, Any]] = None
     runtime_config: RuntimeConfig = Field(default_factory=RuntimeConfig)
     in_response: bool = False
     response_pending: bool = False
@@ -269,6 +271,11 @@ class RealtimeService:
         self._conns[state.session_id] = state
         self.total_usage.connections += 1
         return state.session_id
+
+    def set_session_context(self, conn_id: str, context: dict[str, Any] | None) -> None:
+        st = self._conns.get(conn_id)
+        if st is not None:
+            st.session_context = context
 
     def unregister(self, conn_id: str) -> None:
         st = self._conns.pop(conn_id, None)
@@ -564,6 +571,7 @@ class RealtimeService:
                     runtime_config=cfg,
                     language_code=event.language_code,
                     conversation_id=st.conversation_id,
+                    session_context=st.session_context,
                     turn_id=event.turn_id,
                     turn_revision=event.turn_revision,
                     speech_stopped_at_s=event.speech_stopped_at_s,
