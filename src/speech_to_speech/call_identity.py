@@ -33,6 +33,33 @@ HOST_URL_ENV = "VOICE_HOST_URL"
 ALLOWED_HOSTS_ENV = "VOICE_ALLOWED_HOSTS"
 
 MAX_CONSTITUTION_CHARS = 40_000
+MAX_TRUSTED_EXTRA_CHARS = 8_000
+RESERVED_TRUSTED_KEYS = frozenset({"user_id", "timezone", "medium", "session_routing", "entry_context"})
+# VOICE_BRAINS: JSON {"<companion_id>": {"url": "http://coco-runtime:8080", "key_env": "COCO_RUNTIME_SECRET"}}. A companion without an entry
+# uses the default brain (the one this process was started with). The key is read from the named environment variable, never from the JSON.
+BRAINS_ENV = "VOICE_BRAINS"
+
+
+def brain_for(companion_id: str) -> Optional[tuple[str, dict[str, str]]]:
+    """(base url, headers) of the Companion Runtime that speaks as this companion, or None for the default one."""
+    try:
+        entry = (json.loads(os.getenv(BRAINS_ENV, "") or "{}") or {}).get(companion_id)
+    except ValueError:
+        return None
+    if not isinstance(entry, dict) or not str(entry.get("url") or "").strip():
+        return None
+    key = os.getenv(str(entry.get("key_env") or ""), "").strip()
+    return str(entry["url"]).strip().rstrip("/"), ({"X-Companion-Runtime-Key": key} if key else {})
+
+
+def _valid_trusted_extra(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        return {}
+    clean = {k: v for k, v in value.items() if isinstance(k, str) and k not in RESERVED_TRUSTED_KEYS}
+    try:
+        return clean if len(json.dumps(clean)) <= MAX_TRUSTED_EXTRA_CHARS else {}
+    except (TypeError, ValueError):
+        return {}
 
 
 @dataclass
@@ -53,6 +80,10 @@ class CallIdentity:
     host: str = ""
     # Opaque product context from the host, passed to the brain as TurnInput.application_context.
     application_context: Optional[dict[str, Any]] = None
+    # Facts the product host vouches for about this person (a young person's age band, a spending allowance...), merged verbatim into
+    # trusted_user_context. Voice never reads them. Never able to replace what voice itself sets (see RESERVED_TRUSTED_KEYS).
+    trusted_extra: dict[str, Any] = field(default_factory=dict)
+    selected_model_id: Optional[str] = None
 
 
 def _b64url_decode(value: str) -> bytes:
@@ -178,6 +209,9 @@ async def load_call_context(claims: dict[str, Any], token: str) -> CallIdentity:
         routing = body.get("session_routing")
         identity.session_routing = routing if isinstance(routing, dict) else {}
         identity.application_context = _valid_application_context(body.get("application_context"))
+        identity.trusted_extra = _valid_trusted_extra(body.get("trusted_context"))
+        model = body.get("selected_model_id")
+        identity.selected_model_id = model.strip() if isinstance(model, str) and model.strip() else None
     except Exception as exc:  # the call can still run; Cortex rehydrates on turn one
         logger.warning("Could not load call context from host: %s", exc)
     return identity

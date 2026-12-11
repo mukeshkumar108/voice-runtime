@@ -211,6 +211,11 @@ class CompanionRuntimeModelHandler(BaseOpenAICompatibleHandler):
         ]
         return history, latest_user
 
+    def _brain(self, companion_id: str | None) -> tuple[str, dict[str, str]]:
+        """Where this companion's turns go: its own Companion Runtime if VOICE_BRAINS names one, else the one this handler started with."""
+        found = call_identity.brain_for(companion_id or "") if companion_id else None
+        return found if found is not None else (self.base_url, {})
+
     def _call_identity(self) -> "call_identity.CallIdentity | None":
         return call_identity.REGISTRY.get(self._req_conversation_id)
 
@@ -256,6 +261,7 @@ class CompanionRuntimeModelHandler(BaseOpenAICompatibleHandler):
                 }},
                 "medium": "voice",
             }
+            trusted = {**identity.trusted_extra, **trusted}          # the host's facts about the person; what voice sets itself wins
         logger.info(
             "Brain turn start turn=%s conv=%s history=%d reliability=%s",
             turn_id,
@@ -268,7 +274,7 @@ class CompanionRuntimeModelHandler(BaseOpenAICompatibleHandler):
             "turn_id": turn_id,
             "conversation_id": conversation_id,
             "companion_id": companion_id,
-            "selected_model_id": self.selected_model_id,
+            "selected_model_id": (identity.selected_model_id if identity is not None and identity.selected_model_id else self.selected_model_id),
             "current_sanitized_message": latest_user,
             "message_parts": [{"type": "text", "text": latest_user}] if latest_user.strip() else [],
             "canonical_history": history,
@@ -350,8 +356,10 @@ class CompanionRuntimeModelHandler(BaseOpenAICompatibleHandler):
         if not episode or len(episode["messages"]) < 2:
             return
         try:
+            base, headers = self._brain(episode.get("companion_id"))
             response = self.client.post(
-                f"{self.base_url}/v1/conversations/{episode['conversation_id']}/end",
+                f"{base}/v1/conversations/{episode['conversation_id']}/end",
+                headers=headers,
                 json={"user_id": episode["user_id"], "companion_id": episode["companion_id"],
                       "canonical_history": episode["messages"], "reason": "voice_session_end"},
                 timeout=10.0,
@@ -374,8 +382,11 @@ class CompanionRuntimeModelHandler(BaseOpenAICompatibleHandler):
 
     def _cancel_brain_turn(self, turn_id: str, conversation_id: str) -> None:
         try:
+            identity = call_identity.REGISTRY.get(conversation_id)
+            base, headers = self._brain(identity.companion_id if identity is not None else None)
             response = self.client.post(
-                f"{self.base_url}/v1/turns/{turn_id}/cancel",
+                f"{base}/v1/turns/{turn_id}/cancel",
+                headers=headers,
                 params={"conversation_id": conversation_id},
                 timeout=5.0,
             )
@@ -402,12 +413,13 @@ class CompanionRuntimeModelHandler(BaseOpenAICompatibleHandler):
 
     def _request(self, api_input: dict[str, Any], optional_kwargs: dict[str, Any]) -> Any:
         try:
+            base, brain_headers = self._brain(api_input.get("companion_id"))
             if self.stream:
                 request = self.client.build_request(
                     "POST",
-                    f"{self.base_url}/v1/turns/stream",
+                    f"{base}/v1/turns/stream",
                     json=api_input,
-                    headers={"Accept": "text/event-stream"},
+                    headers={"Accept": "text/event-stream", **brain_headers},
                 )
                 response = self.client.send(request, stream=True)
                 if response.status_code >= 400:
@@ -415,7 +427,7 @@ class CompanionRuntimeModelHandler(BaseOpenAICompatibleHandler):
                     response.close()
                     raise RuntimeError(f"companion-runtime stream rejected ({response.status_code}): {body[:500]}")
                 return response
-            response = self.client.post(f"{self.base_url}/v1/turns", json=api_input)
+            response = self.client.post(f"{base}/v1/turns", json=api_input, headers=brain_headers)
             response.raise_for_status()
             return response.json()
         except Exception:
