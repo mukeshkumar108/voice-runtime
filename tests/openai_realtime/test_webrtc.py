@@ -303,13 +303,9 @@ class TestWebRTCDispatch:
 
 
 class TestBargeInAfterResponseDone:
-    """Speech starting after a response finished must still flush audio the
-    transport buffered but has not played yet: finish_response() runs when the
-    done-sentinel is observed, not when playback completes, so fast TTS can
-    leave seconds of unplayed audio in the WebRTC track with in_response
-    already cleared."""
+    """Raw VAD never flushes transport audio without confirmed intent."""
 
-    def test_speech_start_flushes_buffered_transport_audio(self):
+    def test_speech_start_does_not_flush_buffered_transport_audio(self):
         unit = _make_unit()
         stop_event = ThreadingEvent()
         app = router_module.create_app(pool=[unit], stop_event=stop_event)
@@ -325,10 +321,8 @@ class TestBargeInAfterResponseDone:
 
                 unit.text_output_queue.put(SpeechStartedEvent())
 
-                deadline = time.monotonic() + 2.0
-                while time.monotonic() < deadline and spy.discards == 0:
-                    time.sleep(0.02)
-                assert spy.discards == 1
+                time.sleep(0.15)
+                assert spy.discards == 0
                 # Nothing to cancel: no response was active.
                 assert unit.cancel_scope.generation == generation_before
         stop_event.set()

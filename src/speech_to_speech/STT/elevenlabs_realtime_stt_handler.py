@@ -11,7 +11,6 @@ from time import perf_counter
 from typing import Any, Iterator, Optional
 from urllib.parse import urlencode
 
-import httpx
 import numpy as np
 from rich.console import Console
 from websockets.exceptions import ConnectionClosed
@@ -56,10 +55,14 @@ class ElevenLabsRealtimeSTTHandler(BaseSTTHandler):
         should_listen: Event | None = None,
         gen_kwargs: dict[str, Any] | None = None,
     ) -> None:
-        self.api_key = api_key or os.getenv("ELEVENLABS_API_KEY")
+        self.api_key = (api_key or os.getenv("ELEVENLABS_API_KEY") or "").strip()
         if not self.api_key:
             raise ValueError(
                 "ElevenLabs realtime STT requires elevenlabs_realtime_stt_api_key or ELEVENLABS_API_KEY."
+            )
+        if not self.api_key.startswith("sk_"):
+            raise ValueError(
+                "ElevenLabs realtime STT requires the API key secret (which starts with 'sk_'), not an API key ID."
             )
         self.model_id = model_id
         self.audio_format = audio_format
@@ -76,13 +79,7 @@ class ElevenLabsRealtimeSTTHandler(BaseSTTHandler):
             os.getenv("VOICE_STT_MIN_WORD_LOGPROB", os.getenv("SOPHIE_STT_MIN_WORD_LOGPROB", "-1.5"))
         )
         self.sample_rate = 16000
-        self.http_client = httpx.Client(
-            timeout=20.0,
-            headers={"xi-api-key": self.api_key},
-        )
-
         self._ws: ClientConnection | None = None
-        self._token: str | None = None
         self._session_id: str | None = None
         self._current_turn_id: str | None = None
         self._current_turn_revision: int | None = None
@@ -206,7 +203,6 @@ class ElevenLabsRealtimeSTTHandler(BaseSTTHandler):
 
     def cleanup(self) -> None:
         self._disconnect()
-        self.http_client.close()
 
     def _ensure_connection(self) -> None:
         if self._ws is not None:
@@ -216,7 +212,6 @@ class ElevenLabsRealtimeSTTHandler(BaseSTTHandler):
             "model_id": self.model_id,
             "audio_format": self.audio_format,
             "commit_strategy": "manual",
-            "token": self._issue_token(),
             "include_timestamps": "true",
             "timestamps_granularity": "word",
         }
@@ -229,19 +224,13 @@ class ElevenLabsRealtimeSTTHandler(BaseSTTHandler):
             open_timeout=self.open_timeout_s,
             close_timeout=2.0,
             max_queue=32,
+            additional_headers={"xi-api-key": self.api_key},
         )
         session_message = self._recv_json(timeout=3.0)
         if session_message.get("message_type") != "session_started":
             raise RuntimeError(f"Unexpected ElevenLabs session start payload: {session_message}")
         self._session_id = str(session_message.get("session_id"))
         logger.info("ElevenLabs realtime STT connected session=%s model=%s", self._session_id, self.model_id)
-
-    def _issue_token(self) -> str:
-        response = self.http_client.post("https://api.elevenlabs.io/v1/single-use-token/realtime_scribe")
-        response.raise_for_status()
-        token = str(response.json()["token"])
-        self._token = token
-        return token
 
     def _send_audio_and_collect_partials(self, delta: np.ndarray) -> list[str]:
         if delta.size == 0:
@@ -388,7 +377,6 @@ class ElevenLabsRealtimeSTTHandler(BaseSTTHandler):
 
     def _disconnect(self) -> None:
         if self._ws is None:
-            self._token = None
             self._session_id = None
             return
         try:
@@ -396,5 +384,4 @@ class ElevenLabsRealtimeSTTHandler(BaseSTTHandler):
         except Exception:
             pass
         self._ws = None
-        self._token = None
         self._session_id = None

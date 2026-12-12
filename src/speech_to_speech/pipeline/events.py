@@ -67,6 +67,20 @@ class TranscriptionCompletedEvent(PipelineEvent):
     provider_metadata: dict[str, object] = Field(default_factory=dict, exclude=True)
 
 
+class InterruptionClassificationEvent(PipelineEvent):
+    """Internal result of classifying speech heard during assistant playback."""
+
+    type: Literal["interruption_classification"] = "interruption_classification"
+    decision: Literal["INTERRUPT", "CONTINUE", "UNCERTAIN"]
+    reason: str
+    latency_ms: int = 0
+    transcript: str = ""
+    turn_id: str | None = None
+    turn_revision: int | None = None
+    session_id: str | None = Field(default=None, exclude=True)
+    final_event: TranscriptionCompletedEvent | None = Field(default=None, exclude=True)
+
+
 # ── LLM output events (LMOutputProcessor) ────────────────────────────
 
 

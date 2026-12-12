@@ -134,6 +134,16 @@ async def _recv(conn, timeout: float = 3.0):
     return await asyncio.wait_for(conn.recv(), timeout=timeout)
 
 
+async def _recv_through(conn, event_type: str, limit: int = 12):
+    events = []
+    for _ in range(limit):
+        event = await _recv(conn)
+        events.append(event)
+        if event.type == event_type:
+            return events
+    raise AssertionError(f"did not receive {event_type} within {limit} events")
+
+
 # Our server uses the openai.types.realtime type strings (e.g.
 # "response.output_audio.done").  The production client code matches on
 # event.type using both GA and legacy names for compatibility.  These
@@ -294,8 +304,8 @@ class TestSDKVoiceTurn:
 
 class TestSDKBargeIn:
     @pytest.mark.asyncio
-    async def test_speech_interrupts_active_response(self, server_env):
-        """User speech during audio streaming cancels with turn_detected."""
+    async def test_explicit_speech_interrupts_active_response(self, server_env):
+        """VAD alone continues; an explicit transcript cancels with turn_detected."""
         client = server_env.make_client()
         async with client.realtime.connect(model="test") as conn:
             await _recv(conn)  # session.created
@@ -306,15 +316,19 @@ class TestSDKBargeIn:
             await _recv(conn)  # audio delta
 
             server_env.text_output_queue.put(SpeechStartedEvent())
+            started = await _recv(conn)
+            trace = await _recv(conn)
+            assert started.type == SPEECH_STARTED
+            assert trace.type == "voice_runtime.interruption"
+            assert server_env.response_playing.is_set()
+            assert not server_env.cancel_scope.discarding
 
-            events = []
-            for _ in range(3):
-                events.append(await _recv(conn))
+            server_env.text_output_queue.put(PartialTranscriptionEvent(delta="wait"))
+            events = await _recv_through(conn, RESPONSE_DONE)
 
             types = [e.type for e in events]
             assert AUDIO_DONE in types
             assert RESPONSE_DONE in types
-            assert SPEECH_STARTED in types
 
             done = next(e for e in events if e.type == RESPONSE_DONE)
             assert done.response.status == "cancelled"
@@ -333,22 +347,18 @@ class TestSDKBargeIn:
             await _recv(conn)  # audio delta
 
             server_env.text_output_queue.put(SpeechStartedEvent())
+            server_env.text_output_queue.put(PartialTranscriptionEvent(delta="stop"))
             server_env.text_output_queue.put(AssistantTextEvent(text="stale response text"))
 
-            events = []
-            for _ in range(3):
-                events.append(await _recv(conn))
+            events = await _recv_through(conn, RESPONSE_DONE)
 
             types = [e.type for e in events]
             assert AUDIO_DONE in types
             assert RESPONSE_DONE in types
-            assert SPEECH_STARTED in types
 
             done = next(e for e in events if e.type == RESPONSE_DONE)
             assert done.response.status == "cancelled"
-
-            with pytest.raises(asyncio.TimeoutError):
-                await asyncio.wait_for(conn.recv(), timeout=0.5)
+            assert TRANSCRIPT_DONE not in types
 
 
 # ===================================================================
@@ -411,12 +421,15 @@ class TestSDKInterruptionState:
             assert server_env.response_playing.is_set()
 
             server_env.text_output_queue.put(SpeechStartedEvent())
-            events = []
-            for _ in range(3):
-                events.append(await _recv(conn))
+            await _recv(conn)  # speech started
+            await _recv(conn)  # interruption candidate trace
+            assert server_env.response_playing.is_set()
+            assert not server_env.cancel_scope.discarding
+
+            server_env.text_output_queue.put(PartialTranscriptionEvent(delta="hold on"))
+            events = await _recv_through(conn, RESPONSE_DONE)
 
             types = [e.type for e in events]
-            assert SPEECH_STARTED in types
             assert RESPONSE_DONE in types
 
             await asyncio.sleep(0.1)
@@ -646,11 +659,15 @@ class TestSDKMultiTurn:
 
             # Barge-in
             server_env.text_output_queue.put(SpeechStartedEvent())
-            events = []
-            for _ in range(3):
-                events.append(await _recv(conn))
+            await _recv(conn)  # speech started
+            await _recv(conn)  # interruption candidate trace
+            server_env.text_output_queue.put(PartialTranscriptionEvent(delta="wait"))
+            events = await _recv_through(conn, RESPONSE_DONE)
 
             t1_done = next(e for e in events if e.type == RESPONSE_DONE)
+            assert t1_done.response.status == "cancelled"
+            await _recv(conn)  # confirmed-cancellation trace
+            await _recv(conn)  # partial transcription delta
 
             # Simulate pipeline acknowledging cancellation so discard guard clears
             server_env.output_queue.put(AUDIO_RESPONSE_DONE)

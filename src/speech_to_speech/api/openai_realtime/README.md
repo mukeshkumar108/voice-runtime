@@ -98,7 +98,7 @@ A WebRTC session claims a pipeline unit from the same pool as WebSocket clients;
 Differences from WebSocket mode:
 
 - `input_audio_buffer.append` is rejected with `invalid_event_for_transport` — audio arrives on the media track.
-- `output_audio_buffer.clear` is supported (WebRTC only): unplayed audio buffers server-side, so barge-in and cancellation flush it there. The server also flushes it automatically on `response.cancel` and VAD interruption.
+- `output_audio_buffer.clear` is supported (WebRTC only): unplayed audio buffers server-side, so confirmed barge-in and cancellation flush it there. The server also flushes it automatically on `response.cancel` and intent-confirmed interruption.
 - `session.created` is sent when the data channel opens rather than on connection.
 
 ICE servers (STUN/TURN) can be configured via the `SPEECH_TO_SPEECH_ICE_SERVERS` env var, a JSON list of server entries:
@@ -150,7 +150,7 @@ Both handlers yield `(text, language_code, tools)` tuples. `LMOutputProcessor` f
 
 ## Interruption Handling
 
-Barge-in (user speaks while the assistant is playing audio) is handled cooperatively between the VAD, the `_send_loop`, and the LLM/TTS handlers via a shared `CancelScope` object (`cancel_scope.py`).
+Barge-in (user speaks while the assistant is playing audio) is handled cooperatively between VAD, STT, the interruption-intent gate, the `_send_loop`, and the LLM/TTS handlers via a shared `CancelScope` object (`cancel_scope.py`). Raw VAD is deliberately not cancellation authority: microphone capture and STT continue until the transcript shows clear interruption intent.
 
 ### CancelScope design
 
@@ -174,6 +174,10 @@ sequenceDiagram
     User->>VAD: speaks
     VAD->>SendLoop: speech_started on text_output_queue
     SendLoop->>Client: input_audio_buffer.speech_started
+    SendLoop->>Client: voice_runtime.interruption (vad_detected)
+    VAD->>SendLoop: interim/final transcript
+    SendLoop->>SendLoop: explicit fast path or semantic intent classifier
+    alt INTERRUPT
     SendLoop->>Client: response.done (status=cancelled, reason=turn_detected)
     SendLoop->>SendLoop: cancel_scope.cancel() (gen++ & discarding=True)
     SendLoop->>SendLoop: flush output_queue + text_output_queue
@@ -183,14 +187,18 @@ sequenceDiagram
     TTS->>SendLoop: __RESPONSE_DONE__ (tagged with gen)
     SendLoop->>SendLoop: cancel_scope.response_done(gen) (discarding=False)
     Note over VAD,Client: Pipeline is now processing the new user utterance
+    else CONTINUE or UNCERTAIN
+    SendLoop->>Client: voice_runtime.interruption (decision=continue)
+    Note over TTS,Client: Existing response keeps playing
+    end
 ```
 
 **Step by step:**
 
 1. **VAD detects speech**: puts a `SpeechStartedEvent` on `text_output_queue`.
-2. **`_send_loop` processes text events first** (priority over audio): translates `speech_started` into protocol events. If an active response was in progress, `RealtimeService.dispatch_pipeline_event` emits `response.output_audio.done` + `response.done` with `status="cancelled"` and `reason="turn_detected"`.
-3. **Cancel + queue flush**: if a response is active (`in_response`) *or* pending (`response_pending` -- accepted `response.create`, no audio yet), and interrupts are enabled (see step 4), the send loop calls `cancel_scope.cancel()` (increments generation, enables discard), clears `response_pending`, drains `output_queue` (preserving `__RESPONSE_DONE__` sentinels) and `text_output_queue` (preserving user-side events: `speech_stopped`, partial/completed transcriptions, token usage), then clears `response_playing`.
-4. **Interrupt gating**: the cancel only fires if the `SpeechStartedEvent.interrupt_response` flag is set *and* the session config allows it (`turn_detection.interrupt_response`, read via `RuntimeConfig.interrupt_response_enabled`, default true). When disabled, user speech during a response is transcribed but the response keeps playing.
+2. **`_send_loop` opens a candidate**: it forwards `input_audio_buffer.speech_started`, records whether assistant audio was playing, and emits a diagnostic `voice_runtime.interruption` event. Playback continues.
+3. **Intent gating**: unmistakable stop phrases use a small anchored fast path. Other completed transcripts use the low-latency decision classifier. `CONTINUE`, backchannel, classifier failure, and `UNCERTAIN` all keep the response playing; their transcript does not start a competing brain turn.
+4. **Cancel + queue flush**: only `INTERRUPT` calls `cancel_scope.cancel()`, closes the old response with `reason="turn_detected"`, clears `response_pending`, drains stale output (preserving completion sentinels and user events), discards transport-buffered audio, and clears `response_playing`. The final transcript then enters the normal brain path.
 5. **LLM/TTS cancellation**: handlers capture `gen = cancel_scope.generation` at the start of each response and check `cancel_scope.is_stale(gen)` on every streaming token, aborting early when stale.
 6. **Discard guard**: while `cancel_scope.discarding` is True, the send loop drops audio chunks and assistant text whose `cancel_generation` is not current (see `_generation_is_discardable` above). The guard clears when a `__RESPONSE_DONE__` with a matching generation arrives (via `cancel_scope.response_done(gen)`), or when an explicit `response.create` starts a new response (`cancel_scope.new_response()`).
 7. **Client-initiated cancel**: `response.cancel` calls `cancel_scope.cancel()` (only if a response was active), flushes both queues with the same preservation rules, triggers `finish_response(status="cancelled", reason="client_cancelled")`, re-enables `should_listen`, and clears `response_playing`.

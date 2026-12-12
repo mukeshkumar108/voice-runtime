@@ -121,12 +121,13 @@ class AudioHandler(RealtimeBaseHandler):
     # ── Pipeline event handlers ────────────────────
 
     def on_speech_started(self, conn_id: str, event: SpeechStartedEvent) -> list[ServerEvent]:
-        """Handle VAD speech_started: cancel active response if interrupts enabled, start new input item."""
-        response = self._service.response
+        """Handle VAD speech_started and start a new input item.
+
+        VAD is acoustic evidence, not interruption intent. Cancellation is
+        performed by the router only after transcript-based confirmation.
+        """
         events: list[ServerEvent] = []
         st = self._state(conn_id)
-        if st.in_response and event.interrupt_response and st.runtime_config.interrupt_response_enabled:
-            events.extend(response.finish_response(conn_id, status="cancelled", reason="turn_detected"))
         is_reopen = bool(event.reopened and event.turn_id is not None and event.turn_id == st.speculative_turn_id)
         preserve_active_response = st.in_response
         if is_reopen:

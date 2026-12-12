@@ -23,7 +23,12 @@ from speech_to_speech.api.openai_realtime.transports import WebSocketTransport
 from speech_to_speech.api.openai_realtime.websocket_router import create_app
 from speech_to_speech.pipeline.cancel_scope import CancelScope
 from speech_to_speech.pipeline.control import SESSION_END, PipelineControlMessage, is_control_message
-from speech_to_speech.pipeline.events import AssistantTextEvent, SpeechStartedEvent, TokenUsageEvent
+from speech_to_speech.pipeline.events import (
+    AssistantTextEvent,
+    PartialTranscriptionEvent,
+    SpeechStartedEvent,
+    TokenUsageEvent,
+)
 from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE, PIPELINE_END, AudioOutput
 
 # ---------------------------------------------------------------------------
@@ -410,8 +415,8 @@ class TestSendLoop:
                 assert msg["type"] == "input_audio_buffer.speech_started"
                 assert msg["audio_start_ms"] == 0
 
-    def test_barge_in_discard_clears_after_response_done(self, setup):
-        """After barge-in sets discarding=True, __RESPONSE_DONE__ must clear it back to False."""
+    def test_raw_vad_does_not_cancel_but_explicit_interruption_does(self, setup):
+        """VAD is diagnostic; a clear transcript authorizes cancellation."""
         app, service, _, output_queue, text_output_queue, _, _, response_playing, cancel_scope = setup
         with TestClient(app) as client:
             with client.websocket_connect("/v1/realtime") as ws:
@@ -422,15 +427,26 @@ class TestSendLoop:
                 # Trigger barge-in
                 text_output_queue.put(SpeechStartedEvent())
                 ws.receive_json()  # input_audio_buffer.speech_started
-                ws.receive_json()  # response.output_audio.done
-                ws.receive_json()  # response.done
+                trace = ws.receive_json()
+                assert trace["type"] == "voice_runtime.interruption"
+                assert trace["phase"] == "vad_detected"
                 time.sleep(0.1)
+                assert not cancel_scope.discarding
+                assert response_playing.is_set()
+
+                text_output_queue.put(PartialTranscriptionEvent(delta="wait"))
+                received = [ws.receive_json() for _ in range(6)]
+                assert any(m["type"] == "response.done" for m in received)
+                assert any(
+                    m["type"] == "voice_runtime.interruption" and m["phase"] == "cancelled"
+                    for m in received
+                )
                 assert cancel_scope.discarding
                 output_queue.put(AUDIO_RESPONSE_DONE)
                 time.sleep(0.15)
                 assert not cancel_scope.discarding
 
-    def test_speech_started_cancels_pending_implicit_response(self, setup):
+    def test_speech_started_does_not_cancel_pending_implicit_response(self, setup):
         app, service, _, output_queue, text_output_queue, _, _, response_playing, cancel_scope = setup
         with TestClient(app) as client:
             with client.websocket_connect("/v1/realtime") as ws:
@@ -443,16 +459,14 @@ class TestSendLoop:
                 msg = ws.receive_json()
 
                 assert msg["type"] == "input_audio_buffer.speech_started"
-                time.sleep(0.15)
-                assert cancel_scope.discarding
-                assert cancel_scope.generation == stale_generation + 1
-                assert service._state(conn_id).response_pending is False
-                assert service._state(conn_id).in_response is False
-                assert not response_playing.is_set()
-
-                output_queue.put(AudioOutput(audio=AUDIO_RESPONSE_DONE, cancel_generation=stale_generation))
+                trace = ws.receive_json()
+                assert trace["phase"] == "vad_detected"
                 time.sleep(0.15)
                 assert not cancel_scope.discarding
+                assert cancel_scope.generation == stale_generation
+                assert service._state(conn_id).response_pending is True
+                assert service._state(conn_id).in_response is False
+                assert not response_playing.is_set()
 
     def test_speech_started_does_not_cancel_pending_when_internal_non_interrupt(self, setup):
         app, service, _, _, text_output_queue, _, _, _, cancel_scope = setup

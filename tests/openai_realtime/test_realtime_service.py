@@ -809,17 +809,15 @@ class TestDispatchPipelineEvent:
         assert evt.audio_start_ms == 0
         assert evt.item_id.startswith("item_")
 
-    def test_speech_started_cancels_active_response(self, service, conn_id):
+    def test_speech_started_does_not_cancel_active_response_without_intent(self, service, conn_id):
         service.response._ensure_response(conn_id)
         events = service.dispatch_pipeline_event(
             conn_id,
             SpeechStartedEvent(),
         )
         cancel_events = [e for e in events if isinstance(e, (ResponseAudioDoneEvent, ResponseDoneEvent))]
-        assert len(cancel_events) == 2
-        done = [e for e in cancel_events if isinstance(e, ResponseDoneEvent)][0]
-        assert done.response.status == "cancelled"
-        assert done.response.status_details.reason == "turn_detected"
+        assert cancel_events == []
+        assert service._state(conn_id).in_response is True
         speech = [e for e in events if isinstance(e, InputAudioBufferSpeechStartedEvent)]
         assert len(speech) == 1
 

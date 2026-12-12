@@ -97,6 +97,20 @@ ClientEvent = Union[
     ResponseCancelEvent,
 ]
 
+
+class VoiceRuntimeInterruptionEvent(BaseModel):
+    """Diagnostic lifecycle for intent-gated interruption decisions."""
+
+    type: Literal["voice_runtime.interruption"] = "voice_runtime.interruption"
+    phase: Literal["vad_detected", "interim_transcript", "classification", "decision", "cancelled"]
+    assistant_playing: bool = True
+    transcript: str | None = None
+    classification: Literal["INTERRUPT", "CONTINUE", "UNCERTAIN"] | None = None
+    classification_latency_ms: int | None = None
+    decision: Literal["cancel", "continue"] | None = None
+    reason: str | None = None
+
+
 ServerEvent = Union[
     SessionCreatedEvent,
     RealtimeErrorEvent,
@@ -113,6 +127,7 @@ ServerEvent = Union[
     ResponseFunctionCallArgumentsDoneEvent,
     ResponseTextDeltaEvent,
     ResponseTextDoneEvent,
+    VoiceRuntimeInterruptionEvent,
 ]
 
 RealtimeEvent = Union[ClientEvent, ServerEvent]

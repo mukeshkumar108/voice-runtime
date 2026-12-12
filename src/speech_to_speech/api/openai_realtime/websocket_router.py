@@ -23,6 +23,7 @@ from speech_to_speech import call_identity, experiences_api
 from speech_to_speech.api.openai_realtime.pipeline_unit import PipelineUnit, SessionState
 from speech_to_speech.api.openai_realtime.service import (
     PIPELINE_SAMPLE_RATE,
+    VoiceRuntimeInterruptionEvent,
     build_error_event,
 )
 from speech_to_speech.api.openai_realtime.transports import (
@@ -33,6 +34,7 @@ from speech_to_speech.api.openai_realtime.transports import (
 from speech_to_speech.pipeline.control import SESSION_END, PipelineControlMessage, is_control_message
 from speech_to_speech.pipeline.events import (
     AssistantTextEvent,
+    InterruptionClassificationEvent,
     PartialTranscriptionEvent,
     PipelineEvent,
     SpeechStartedEvent,
@@ -42,6 +44,7 @@ from speech_to_speech.pipeline.events import (
 )
 from speech_to_speech.pipeline.log_context import pipeline_log_ctx
 from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE, PIPELINE_END, AudioOutput
+from speech_to_speech.turn_taking import InterruptionIntentClassifier, explicit_interruption
 
 # aiortc (the 'webrtc' extra) is optional. Import it here, at module load,
 # rather than lazily in the calls endpoint: the av/cryptography C extensions
@@ -90,8 +93,26 @@ def _keep_audio_sentinel(item: Any) -> bool:
 def _keep_user_text_event(item: Any) -> bool:
     return isinstance(
         item,
-        (SpeechStoppedEvent, PartialTranscriptionEvent, TranscriptionCompletedEvent, TokenUsageEvent),
+        (
+            SpeechStoppedEvent,
+            PartialTranscriptionEvent,
+            TranscriptionCompletedEvent,
+            InterruptionClassificationEvent,
+            TokenUsageEvent,
+        ),
     )
+
+
+def _append_interim(existing: str, delta: str) -> str:
+    """Accept providers that emit either deltas or cumulative interim text."""
+    delta = delta.strip()
+    if not delta:
+        return existing
+    if delta.startswith(existing):
+        return delta
+    if existing.endswith(delta):
+        return existing
+    return f"{existing} {delta}".strip()
 
 
 def _audio_payload(item: Any) -> Any:
@@ -418,6 +439,8 @@ async def _dispatch_client_event(
 
 
 def create_app(pool: list[PipelineUnit], stop_event: ThreadingEvent) -> FastAPI:
+    interruption_classifier = InterruptionIntentClassifier()
+
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         # One send loop per pipeline unit; each polls its own queues and forwards
@@ -742,6 +765,60 @@ def create_app(pool: list[PipelineUnit], stop_event: ThreadingEvent) -> FastAPI:
             return Response(status_code=200)
         return Response(content="Unknown call", status_code=404, media_type="text/plain")
 
+    async def _classify_interruption(
+        unit: PipelineUnit,
+        classified_session_id: str,
+        final_event: TranscriptionCompletedEvent,
+    ) -> None:
+        """Classify off the event loop, then return the result through the ordered event queue."""
+        result = await asyncio.to_thread(interruption_classifier.classify, final_event.transcript)
+        if unit.session is None or unit.session.session_id != classified_session_id:
+            return
+        unit.text_output_queue.put(
+            InterruptionClassificationEvent(
+                decision=result.decision.value,
+                reason=result.reason,
+                latency_ms=result.latency_ms,
+                transcript=final_event.transcript,
+                turn_id=final_event.turn_id,
+                turn_revision=final_event.turn_revision,
+                session_id=classified_session_id,
+                final_event=final_event,
+            )
+        )
+
+    async def _cancel_for_interruption(
+        unit: PipelineUnit,
+        transport: SessionTransport,
+        session_id: str,
+        *,
+        reason: str,
+    ) -> None:
+        st = unit.service._state(session_id)
+        session = unit.session
+        if st.in_response:
+            await transport.send_events(
+                unit.service.finish_response(session_id, status="cancelled", reason="turn_detected")
+            )
+        unit.cancel_scope.cancel()
+        st.response_pending = False
+        _flush_queue(unit.output_queue, preserve=_keep_audio_sentinel)
+        _flush_queue(unit.text_output_queue, preserve=_keep_user_text_event)
+        transport.discard_pending_audio()
+        unit.response_playing.clear()
+        await transport.send_events(
+            [
+                VoiceRuntimeInterruptionEvent(
+                    phase="cancelled",
+                    assistant_playing=bool(session and session.interruption_assistant_playing),
+                    classification="INTERRUPT",
+                    decision="cancel",
+                    reason=reason,
+                )
+            ]
+        )
+        logger.info("Pipeline %d: confirmed interruption; response cancelled (%s)", unit.index, reason)
+
     async def _send_loop_for(unit: PipelineUnit) -> None:
         """Per-pipeline send loop. Polls this unit's output queues and forwards
         to the transport currently attached via unit.session.
@@ -760,7 +837,8 @@ def create_app(pool: list[PipelineUnit], stop_event: ThreadingEvent) -> FastAPI:
                 transport = session.transport if session is not None else None
                 session_id = session.session_id if session is not None else None
 
-                # Text events first (speech_started cancels active response).
+                # Text events first. VAD starts an interruption candidate;
+                # transcript intent, never raw acoustic activity, authorizes cancellation.
                 try:
                     text_msg = unit.text_output_queue.get_nowait()
                     is_speech_start = isinstance(text_msg, SpeechStartedEvent)
@@ -772,44 +850,152 @@ def create_app(pool: list[PipelineUnit], stop_event: ThreadingEvent) -> FastAPI:
                         was_in_response = st.in_response
                         was_response_pending = st.response_pending
 
-                    if isinstance(text_msg, AssistantTextEvent) and _generation_is_discardable(
-                        unit, text_msg.cancel_generation
-                    ):
-                        pass
-                    elif transport is not None and isinstance(text_msg, PipelineEvent) and session_id:
-                        events = unit.service.dispatch_pipeline_event(session_id, text_msg)
-                        if events:
-                            await transport.send_events(events)
-
-                    if is_speech_start and session_id:
+                    defer_dispatch = False
+                    if is_speech_start and session is not None and session_id:
+                        if transport is not None:
+                            events = unit.service.dispatch_pipeline_event(session_id, text_msg)
+                            if events:
+                                await transport.send_events(events)
+                        defer_dispatch = True
                         active_cfg = unit.service._state(session_id).runtime_config
                         interrupt_enabled = text_msg.interrupt_response and (
                             active_cfg is None or active_cfg.interrupt_response_enabled
                         )
-                        if interrupt_enabled and transport is not None:
-                            # Flush even when no response is active: the WebRTC
-                            # track can still hold unplayed audio from a response
-                            # whose done-sentinel was already observed —
-                            # finish_response() runs on the sentinel, not when
-                            # playback completes. No-op over WebSocket.
-                            transport.discard_pending_audio()
-                        if was_in_response or was_response_pending:
-                            if interrupt_enabled:
-                                unit.cancel_scope.cancel()
-                                unit.service._state(session_id).response_pending = False
-                                _flush_queue(unit.output_queue, preserve=_keep_audio_sentinel)
-                                _flush_queue(unit.text_output_queue, preserve=_keep_user_text_event)
-                                if unit.response_playing.is_set():
-                                    unit.response_playing.clear()
-                                logger.info(
-                                    "Pipeline %d: speech during %s: cancelled, queue flushed",
-                                    unit.index,
-                                    "response" if was_in_response else "pending response",
+                        if interrupt_enabled and (was_in_response or was_response_pending or unit.response_playing.is_set()):
+                            session.interruption_candidate = True
+                            session.interruption_assistant_playing = unit.response_playing.is_set()
+                            session.interruption_text = ""
+                            session.interruption_turn_id = text_msg.turn_id
+                            session.interruption_turn_revision = text_msg.turn_revision
+                            session.interruption_classifying = False
+                            session.interruption_confirmed = False
+                            if transport is not None:
+                                await transport.send_events(
+                                    [
+                                        VoiceRuntimeInterruptionEvent(
+                                            phase="vad_detected",
+                                            assistant_playing=session.interruption_assistant_playing,
+                                        )
+                                    ]
                                 )
-                            else:
-                                logger.info(
-                                    f"Pipeline {unit.index}: speech during response: interrupt_response disabled, ignoring"
+                            logger.info(
+                                "Pipeline %d: VAD during assistant output; awaiting interruption intent",
+                                unit.index,
+                            )
+
+                    if (
+                        isinstance(text_msg, PartialTranscriptionEvent)
+                        and session is not None
+                        and session.interruption_candidate
+                    ):
+                        session.interruption_text = _append_interim(session.interruption_text, text_msg.delta)
+                        if transport is not None:
+                            await transport.send_events(
+                                [
+                                    VoiceRuntimeInterruptionEvent(
+                                        phase="interim_transcript",
+                                        assistant_playing=session.interruption_assistant_playing,
+                                        transcript=session.interruption_text,
+                                    )
+                                ]
+                            )
+                        if not session.interruption_confirmed and explicit_interruption(session.interruption_text):
+                            session.interruption_confirmed = True
+                            if transport is not None and session_id:
+                                await transport.send_events(
+                                    [
+                                        VoiceRuntimeInterruptionEvent(
+                                            phase="classification",
+                                            assistant_playing=session.interruption_assistant_playing,
+                                            transcript=session.interruption_text,
+                                            classification="INTERRUPT",
+                                            classification_latency_ms=0,
+                                            decision="cancel",
+                                            reason="explicit_phrase",
+                                        )
+                                    ]
                                 )
+                                await _cancel_for_interruption(
+                                    unit, transport, session_id, reason="explicit_phrase"
+                                )
+
+                    if (
+                        isinstance(text_msg, TranscriptionCompletedEvent)
+                        and session is not None
+                        and session.interruption_candidate
+                    ):
+                        defer_dispatch = True
+                        if session.interruption_confirmed:
+                            # The fast path already cancelled; the final text now
+                            # becomes the user's next ordinary turn.
+                            defer_dispatch = False
+                            session.interruption_candidate = False
+                        elif not session.interruption_classifying:
+                            session.interruption_classifying = True
+                            asyncio.create_task(_classify_interruption(unit, session_id, text_msg))
+
+                    if isinstance(text_msg, InterruptionClassificationEvent) and session is not None and session_id:
+                        defer_dispatch = True
+                        if text_msg.session_id is not None and text_msg.session_id != session_id:
+                            continue
+                        decision = text_msg.decision
+                        if transport is not None:
+                            await transport.send_events(
+                                [
+                                    VoiceRuntimeInterruptionEvent(
+                                        phase="classification",
+                                        assistant_playing=session.interruption_assistant_playing,
+                                        transcript=text_msg.transcript,
+                                        classification=decision,
+                                        classification_latency_ms=text_msg.latency_ms,
+                                        decision="cancel" if decision == "INTERRUPT" else "continue",
+                                        reason=text_msg.reason,
+                                    )
+                                ]
+                            )
+                        if decision == "INTERRUPT" and transport is not None:
+                            if not session.interruption_confirmed:
+                                session.interruption_confirmed = True
+                                await _cancel_for_interruption(
+                                    unit, transport, session_id, reason=text_msg.reason
+                                )
+                            if text_msg.final_event is not None:
+                                events = unit.service.dispatch_pipeline_event(session_id, text_msg.final_event)
+                                if events:
+                                    await transport.send_events(events)
+                        elif text_msg.final_event is not None and transport is not None:
+                            # Close the client-visible transcript item without
+                            # starting a competing brain turn or polluting chat.
+                            events = unit.service.conversation.on_transcription_completed(
+                                session_id, text_msg.final_event
+                            )
+                            if events:
+                                await transport.send_events(events)
+                        logger.info(
+                            "Pipeline %d: interruption classification=%s latency_ms=%d decision=%s reason=%s",
+                            unit.index,
+                            decision,
+                            text_msg.latency_ms,
+                            "cancel" if decision == "INTERRUPT" else "continue",
+                            text_msg.reason,
+                        )
+                        session.interruption_candidate = False
+                        session.interruption_classifying = False
+                        session.interruption_text = ""
+
+                    if isinstance(text_msg, AssistantTextEvent) and _generation_is_discardable(
+                        unit, text_msg.cancel_generation
+                    ):
+                        pass
+                    elif (
+                        not defer_dispatch
+                        and transport is not None
+                        and isinstance(text_msg, PipelineEvent)
+                        and session_id
+                    ):
+                        events = unit.service.dispatch_pipeline_event(session_id, text_msg)
+                        if events:
+                            await transport.send_events(events)
                 except Empty:
                     pass
 

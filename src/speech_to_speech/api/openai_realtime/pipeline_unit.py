@@ -44,6 +44,13 @@ class SessionState(BaseModel):
     # its handlers may still emit this session's output — until SESSION_END
     # actually drains. Reported as "stuck" by /v1/pool.
     quarantined_at: Optional[float] = None
+    interruption_candidate: bool = False
+    interruption_assistant_playing: bool = False
+    interruption_text: str = ""
+    interruption_turn_id: Optional[str] = None
+    interruption_turn_revision: Optional[int] = None
+    interruption_classifying: bool = False
+    interruption_confirmed: bool = False
 
 
 class PipelineUnit(BaseModel):
