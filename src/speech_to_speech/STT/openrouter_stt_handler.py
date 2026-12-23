@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import logging
 import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from queue import Queue
 from threading import Event
@@ -30,6 +31,12 @@ FALLBACK_ATTEMPTS = 2
 PRIMARY_ATTEMPT_TIMEOUT_S = 6.0
 FALLBACK_ATTEMPT_TIMEOUT_S = 10.0
 RETRY_BACKOFF_S = 0.3
+# A long answer is a big upload: allow this much more per second of speech, and above CHUNK_S send it in pieces.
+TIMEOUT_PER_AUDIO_S = 0.2
+CHUNK_S = 45.0
+CHUNK_SEARCH_S = 6.0          # how far back from a piece's end to look for a pause to cut at
+PARALLEL_PIECES = 4
+SAMPLE_RATE = 16000
 # These mean "this endpoint will not work for this request" (bad key, no credit, wrong model): retrying it is pointless.
 NO_RETRY_STATUS = {400, 401, 402, 403, 404, 422}
 
@@ -85,7 +92,38 @@ class OpenRouterSTTHandler(BaseSTTHandler):
         if fb_url and fb_key:
             self._endpoints.append(_Endpoint("fallback", fb_url, fb_key, fb_model, FALLBACK_ATTEMPTS, FALLBACK_ATTEMPT_TIMEOUT_S))
 
-    def _transcribe(self, wav_bytes: bytes, base_data: dict[str, Any], turn_id: str | None) -> tuple[dict[str, Any], _Endpoint, float] | None:
+    def _pieces(self, audio: np.ndarray) -> list[np.ndarray]:
+        """The turn cut at its quietest moments into pieces of at most CHUNK_S, so no single request is large."""
+        size, search, frame = int(CHUNK_S * SAMPLE_RATE), int(CHUNK_SEARCH_S * SAMPLE_RATE), SAMPLE_RATE // 5
+        pieces, start = [], 0
+        while len(audio) - start > size:
+            window = audio[start + size - search : start + size].astype(np.float32)
+            frames = window[: len(window) // frame * frame].reshape(-1, frame)
+            cut = start + size - search + int(np.argmin(np.abs(frames).mean(axis=1))) * frame + frame // 2 if len(frames) else start + size
+            pieces.append(audio[start:cut])
+            start = cut
+        pieces.append(audio[start:])
+        return pieces
+
+    def _transcribe_turn(self, audio: np.ndarray, base_data: dict[str, Any], turn_id: str | None) -> tuple[dict[str, Any], _Endpoint, float] | None:
+        """The whole turn, in pieces when long. All pieces or nothing: half an answer is worse than saying it was not heard."""
+        started_at = perf_counter()
+        pieces = self._pieces(audio)
+
+        def one(piece: np.ndarray):
+            return self._transcribe(self._wav_bytes_from_audio(piece), base_data, turn_id, len(piece) / SAMPLE_RATE)
+
+        if len(pieces) == 1:
+            return one(pieces[0])
+        with ThreadPoolExecutor(max_workers=PARALLEL_PIECES) as pool:
+            results = list(pool.map(one, pieces))
+        if any(r is None for r in results):
+            return None
+        text = " ".join(t for t in (str(r[0].get("text", "")).strip() for r in results) if t)
+        cost = sum((r[0].get("usage") or {}).get("cost") or 0 for r in results)
+        return {"text": text, "usage": {"cost": cost}}, results[0][1], perf_counter() - started_at
+
+    def _transcribe(self, wav_bytes: bytes, base_data: dict[str, Any], turn_id: str | None, audio_s: float = 0.0) -> tuple[dict[str, Any], _Endpoint, float] | None:
         """(payload, endpoint used, seconds) from the first endpoint that answers, or None when every attempt failed."""
         started_at = perf_counter()
         for endpoint in self._endpoints:
@@ -97,7 +135,7 @@ class OpenRouterSTTHandler(BaseSTTHandler):
                         data=data,
                         files={"file": ("turn.wav", wav_bytes, "audio/wav")},
                         headers={"Authorization": f"Bearer {endpoint.api_key}"},
-                        timeout=endpoint.timeout_s,
+                        timeout=endpoint.timeout_s + audio_s * TIMEOUT_PER_AUDIO_S,
                     )
                     response.raise_for_status()
                     return response.json(), endpoint, perf_counter() - started_at
@@ -119,7 +157,6 @@ class OpenRouterSTTHandler(BaseSTTHandler):
             return
 
         voice_features.submit(vad_audio.turn_id, vad_audio.audio)  # off-path, best effort
-        wav_bytes = self._wav_bytes_from_audio(vad_audio.audio)
         data: dict[str, Any] = {
             "model": self.model_name,
             "temperature": str(self.temperature),
@@ -128,7 +165,7 @@ class OpenRouterSTTHandler(BaseSTTHandler):
         if self.language:
             data["language"] = self.language
 
-        result = self._transcribe(wav_bytes, data, vad_audio.turn_id)
+        result = self._transcribe_turn(vad_audio.audio, data, vad_audio.turn_id)
         if result is None:
             logger.error(
                 "STT failed on every provider turn=%s rev=%s (%s)",

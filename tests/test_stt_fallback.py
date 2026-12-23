@@ -138,3 +138,21 @@ def test_without_a_fallback_configured_behaviour_is_the_primary_alone(monkeypatc
         assert out == [] and p.hits == 2 and isinstance(queue.get_nowait(), ResponseFailedEvent)
     finally:
         p.close()
+
+
+def test_a_long_answer_is_sent_in_pieces_and_joined_in_order(monkeypatch):
+    p = _Provider(["ok"], "part")
+    try:
+        queue: Queue = Queue()
+        monkeypatch.delenv("VOICE_STT_FALLBACK_BASE_URL", raising=False)
+        h = object.__new__(OpenRouterSTTHandler)
+        h.setup(api_key="primary-key", base_url=p.url, text_output_queue=queue)
+        audio = np.ones(16000 * 100, dtype=np.int16) * 1000
+        audio[16000 * 42 : 16000 * 43] = 0                                    # a pause to cut at
+        pieces = h._pieces(audio)
+        assert sum(len(x) for x in pieces) == len(audio) and all(len(x) <= 16000 * 45 for x in pieces)
+        assert 16000 * 42 <= len(pieces[0]) <= 16000 * 43
+        out = list(h.process(VADAudio(audio=audio, mode="final", turn_id="t1", turn_revision=0)))
+        assert [o.text for o in out] == ["part part part"] and p.hits == len(pieces) == 3
+    finally:
+        p.close()
