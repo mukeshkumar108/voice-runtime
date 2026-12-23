@@ -320,3 +320,9 @@ def test_session_end_failure_never_raises_and_empty_session_is_silent():
     handler._serialize(chat)
     handler._note_assistant("hi")
     handler.on_session_end()          # runtime down: swallowed
+
+
+def test_a_message_with_a_picture_reads_as_its_words():
+    content = [{"type": "input_text", "text": "what is this?"}, {"type": "input_image", "image_url": "s3://b/u/me/a.jpg"}]
+    assert CompanionRuntimeModelHandler._words(content) == "what is this?"
+    assert CompanionRuntimeModelHandler._words("plain") == "plain"

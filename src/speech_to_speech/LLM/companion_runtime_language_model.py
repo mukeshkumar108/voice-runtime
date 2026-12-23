@@ -201,7 +201,7 @@ class CompanionRuntimeModelHandler(BaseOpenAICompatibleHandler):
         becomes the brain's ``canonical_history``.
         """
         messages = [m for m in chat.to_transformers_chat() if m.get("role") in ("user", "assistant")]
-        texts = [(m.get("role"), str(m.get("content", ""))) for m in messages]
+        texts = [(m.get("role"), CompanionRuntimeModelHandler._words(m.get("content"))) for m in messages]
         latest_user = next((text for role, text in reversed(texts) if role == "user"), "")
         prior = texts[:-1] if texts and texts[-1][0] == "user" else texts
         history = [
@@ -210,6 +210,22 @@ class CompanionRuntimeModelHandler(BaseOpenAICompatibleHandler):
             if text.strip()
         ]
         return history, latest_user
+
+    @staticmethod
+    def _words(content: Any) -> str:
+        """The text of a chat entry; one that carries pictures is a list of parts."""
+        if isinstance(content, list):
+            return " ".join(str(p.get("text", "")) for p in content if isinstance(p, dict) and p.get("type") == "input_text").strip()
+        return str(content or "")
+
+    @staticmethod
+    def _shared_urls(chat: Chat) -> list[str]:
+        """Files sent with the current (latest) user message."""
+        for message in reversed(chat.to_transformers_chat()):
+            if message.get("role") == "user":
+                content = message.get("content")
+                return [p["image_url"] for p in content if isinstance(p, dict) and p.get("type") == "input_image" and p.get("image_url")] if isinstance(content, list) else []
+        return []
 
     def _brain(self, companion_id: str | None) -> tuple[str, dict[str, str]]:
         """Where this companion's turns go: its own Companion Runtime if VOICE_BRAINS names one, else the one this handler started with."""
@@ -225,6 +241,11 @@ class CompanionRuntimeModelHandler(BaseOpenAICompatibleHandler):
         conversation_id = self._req_conversation_id
         identity = self._call_identity()
         self._req_user_text = latest_user
+        self._req_files = self._shared_urls(active_chat)
+        self._partial = ""
+        files = call_identity.resolve_files(identity, self._req_files) if identity is not None and self._req_files else []
+        if files:
+            identity.shared[latest_user] = files
         # This call's own transcript (before the product chat's earlier history
         # is prepended), kept to hand to the brain when the call ends.
         self._episode = {
@@ -247,6 +268,8 @@ class CompanionRuntimeModelHandler(BaseOpenAICompatibleHandler):
             # The chat's own history precedes this call's spoken turns; the
             # previous Runtime state is carried verbatim so Cortex is not
             # rehydrated on every spoken turn.
+            # A message that came with files keeps them, so the next question about "that photo" can still see it.
+            history = [{**h, "parts": [{"type": "text", "text": h["content"]}, *identity.shared[h["content"]]]} if h["role"] == "user" and h["content"] in identity.shared else h for h in history]
             history = (identity.history + history)[-40:]
             user_id, timezone, companion_id = identity.user_id, identity.timezone, identity.companion_id
             trusted = {
@@ -276,7 +299,7 @@ class CompanionRuntimeModelHandler(BaseOpenAICompatibleHandler):
             "companion_id": companion_id,
             "selected_model_id": (identity.selected_model_id if identity is not None and identity.selected_model_id else self.selected_model_id),
             "current_sanitized_message": latest_user,
-            "message_parts": [{"type": "text", "text": latest_user}] if latest_user.strip() else [],
+            "message_parts": [*([{"type": "text", "text": latest_user}] if latest_user.strip() else []), *files],
             "canonical_history": history,
             "trusted_user_context": trusted,
             "transcript_reliability": self._req_reliability,
@@ -379,6 +402,14 @@ class CompanionRuntimeModelHandler(BaseOpenAICompatibleHandler):
         turn_id, conversation_id = pending
         self._pending_brain_turn = None
         self._cancel_brain_turn(turn_id, conversation_id)
+        # Talked over while she was still answering: what was asked, and what she had said, still belong in the chat.
+        identity = call_identity.REGISTRY.get(conversation_id)
+        partial = getattr(self, "_partial", "").strip()
+        if identity is not None and partial:
+            self._note_assistant(partial)
+            call_identity.report_completed_turn(
+                identity, turn_id=turn_id, user_text=self._req_user_text, assistant_text=f"{partial}…", next_session_state=None,
+                reliability_status=str((self._req_reliability or {}).get("status", "reliable")), attachments=getattr(self, "_req_files", None) or None)
 
     def _cancel_brain_turn(self, turn_id: str, conversation_id: str) -> None:
         try:
@@ -460,6 +491,7 @@ class CompanionRuntimeModelHandler(BaseOpenAICompatibleHandler):
                             "Brain first delta after %.0fms",
                             (monotonic() - self._request_sent_at) * 1000,
                         )
+                    self._partial = getattr(self, "_partial", "") + data["delta"]
                     yield TextDelta(text=data["delta"])
                 elif event_name == "completed":
                     result = data.get("result", {})
@@ -511,6 +543,7 @@ class CompanionRuntimeModelHandler(BaseOpenAICompatibleHandler):
             next_session_state=state if isinstance(state, dict) else None,
             reliability_status=str((self._req_reliability or {}).get("status", "reliable")),
             cards=metadata.get("cards") if isinstance(metadata.get("cards"), list) else None,
+            attachments=getattr(self, "_req_files", None) or None,
         )
 
     def _iter_response_events(self, payload: dict[str, Any]) -> Iterator[ProviderEvent]:

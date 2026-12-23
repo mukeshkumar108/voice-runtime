@@ -84,6 +84,8 @@ class CallIdentity:
     # trusted_user_context. Voice never reads them. Never able to replace what voice itself sets (see RESERVED_TRUSTED_KEYS).
     trusted_extra: dict[str, Any] = field(default_factory=dict)
     selected_model_id: Optional[str] = None
+    # Pictures and documents shared during this call, by the words they came with, so later turns can still see them.
+    shared: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
 
 
 def _b64url_decode(value: str) -> bytes:
@@ -203,7 +205,8 @@ async def load_call_context(claims: dict[str, Any], token: str) -> CallIdentity:
             body = response.json()
         identity.history = [
             {"id": str(h["id"]), "role": h["role"], "content": h["content"],
-             **({"created_at": h["created_at"]} if h.get("created_at") else {})}
+             **({"created_at": h["created_at"]} if h.get("created_at") else {}),
+             **({"parts": h["parts"]} if isinstance(h.get("parts"), list) and h["parts"] else {})}
             for h in (body.get("history") or []) if h.get("content")
         ]
         routing = body.get("session_routing")
@@ -217,10 +220,26 @@ async def load_call_context(claims: dict[str, Any], token: str) -> CallIdentity:
     return identity
 
 
+def resolve_files(identity: CallIdentity, urls: list[str]) -> list[dict[str, Any]]:
+    """Ask the product host for a readable link to each file shared in the call (it signs only the caller's own). Returns the Runtime's file parts;
+    a file that cannot be resolved is left out, and the turn goes on without it."""
+    base = identity.host or host_base_url()
+    if not base or not urls:
+        return []
+    try:
+        response = httpx.post(f"{base}/api/voice/files", headers=_host_headers(identity.token), json={"urls": urls}, timeout=10.0)
+        response.raise_for_status()
+        return [{"type": "file", "mediaType": f["mediaType"], "name": f["name"], "url": f["signed"]} for f in response.json().get("files", [])]
+    except Exception as exc:
+        logger.warning("Could not read the files shared in the call: %s", exc)
+        return []
+
+
 def report_completed_turn(
     identity: CallIdentity, *, turn_id: str, user_text: str, assistant_text: str,
     next_session_state: Optional[dict[str, Any]], reliability_status: str,
     cards: Optional[list[Any]] = None,
+    attachments: Optional[list[str]] = None,
 ) -> None:
     """Fire-and-forget (daemon thread): a spoken turn becomes chat history."""
     base = identity.host or host_base_url()
@@ -237,6 +256,7 @@ def report_completed_turn(
                     "next_session_state": next_session_state, "reliability_status": reliability_status,
                     # What a tool made while she spoke (picture, checklist, music): the host keeps it on the message.
                     **({"cards": cards} if cards else {}),
+                    **({"attachments": attachments} if attachments else {}),
                 },
                 timeout=15.0,
             )
