@@ -510,6 +510,7 @@ class CompanionRuntimeModelHandler(BaseOpenAICompatibleHandler):
             assistant_text=assistant_text,
             next_session_state=state if isinstance(state, dict) else None,
             reliability_status=str((self._req_reliability or {}).get("status", "reliable")),
+            cards=metadata.get("cards") if isinstance(metadata.get("cards"), list) else None,
         )
 
     def _iter_response_events(self, payload: dict[str, Any]) -> Iterator[ProviderEvent]:

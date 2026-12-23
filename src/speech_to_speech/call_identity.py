@@ -220,6 +220,7 @@ async def load_call_context(claims: dict[str, Any], token: str) -> CallIdentity:
 def report_completed_turn(
     identity: CallIdentity, *, turn_id: str, user_text: str, assistant_text: str,
     next_session_state: Optional[dict[str, Any]], reliability_status: str,
+    cards: Optional[list[Any]] = None,
 ) -> None:
     """Fire-and-forget (daemon thread): a spoken turn becomes chat history."""
     base = identity.host or host_base_url()
@@ -234,6 +235,8 @@ def report_completed_turn(
                 json={
                     "turn_id": turn_id, "user_text": user_text, "assistant_text": assistant_text,
                     "next_session_state": next_session_state, "reliability_status": reliability_status,
+                    # What a tool made while she spoke (picture, checklist, music): the host keeps it on the message.
+                    **({"cards": cards} if cards else {}),
                 },
                 timeout=15.0,
             )
